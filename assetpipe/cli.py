@@ -682,26 +682,34 @@ def cmd_viewer(args) -> int:
     return 0
 
 
-def _export_son(out_dir, scan_id, endpoint, ingest, uploader=None) -> int:
+def _export_son(out_dir, scan_id, endpoint, ingest, uploader=None, capture_id=None) -> int:
     """Build the son quest-asset-scan payload from the catalog; optionally POST.
 
-    When ``uploader`` is set, large meshes/scans (PLY/GLB) are pushed to blob
-    storage and ``model_3d_ref`` becomes the URL — the raw file never touches
-    son's API body.
+    ``capture_id`` is the string son's scene contract requires. When omitted,
+    ``build_quest_scan_payload`` sets it to ``scan_id``. When ``uploader`` is
+    set, large meshes/scans (PLY/GLB) are pushed to blob storage and
+    ``model_3d_ref`` becomes the URL — the raw file never touches son's API body.
     """
-    from .integrations import build_quest_scan_payload, post_scan
+    from .integrations import build_quest_scan_payload, export_son_contract_errors, post_scan
 
     catalog = AssetCatalog(os.path.join(out_dir, "twin.db"))
     rows = catalog.all()
     catalog.close()
     action = "ingest_scan" if ingest else "preview_scan"
-    payload = build_quest_scan_payload(rows, scan_id=scan_id, action=action, uploader=uploader)
+    payload = build_quest_scan_payload(
+        rows, scan_id=scan_id, action=action, uploader=uploader, capture_id=capture_id,
+    )
+    errors = export_son_contract_errors(payload)
+    if errors:
+        print("!! export-son contract: " + "; ".join(errors))
+        return 1
 
     out_json = os.path.join(out_dir, "son_quest_scan.json")
     with open(out_json, "w") as fh:
         json.dump(payload, fh, indent=2)
     up = " + blob-upload" if uploader else ""
-    print(f"✔ {len(payload['detected_assets'])} detections ({action}{up}) -> {out_json}")
+    print(f"✔ {len(payload['detected_assets'])} detections ({action}{up}) "
+          f"capture_id={payload['capture_id']} -> {out_json}")
 
     if endpoint:
         try:
@@ -734,7 +742,8 @@ def _uploader_from_args(args):
 def cmd_export_son(args) -> int:
     """Emit the son `quest-asset-scan` payload from the catalog (optionally POST)."""
     return _export_son(args.out, args.scan_id, args.endpoint, args.ingest,
-                       uploader=_uploader_from_args(args))
+                       uploader=_uploader_from_args(args),
+                       capture_id=args.capture_id)
 
 
 def cmd_sim_export(args) -> int:
@@ -1087,6 +1096,9 @@ def main(argv=None) -> int:
     e = sub.add_parser("export-son", help="emit son quest-asset-scan payload (optionally POST)")
     _add_out(e)
     e.add_argument("--scan-id", default="assetpipe-scan", help="scan id for the batch")
+    e.add_argument("--capture-id", default=None,
+                   help="capture_id string son's scene contract requires; "
+                        "defaults to --scan-id")
     e.add_argument("--endpoint", help="son /api/quest-asset-scan URL to POST to")
     e.add_argument("--ingest", action="store_true",
                    help="use action=ingest_scan (persist) instead of preview_scan")

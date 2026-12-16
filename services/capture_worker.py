@@ -72,7 +72,11 @@ from fastapi.staticfiles import StaticFiles  # noqa: E402
 from assetpipe.capture.folder import FolderSource  # noqa: E402
 from assetpipe.catalog import AssetCatalog, build_viewer  # noqa: E402
 from assetpipe.pipeline import AssetPipeline, PipelineConfig  # noqa: E402
-from assetpipe.integrations import build_quest_scan_payload, post_scan  # noqa: E402
+from assetpipe.integrations import (  # noqa: E402
+    build_quest_scan_payload,
+    export_son_contract_errors,
+    post_scan,
+)
 from assetpipe.integrations.blob import LocalCopyUploader  # noqa: E402
 
 PORT = int(os.environ.get("WORKER_PORT", "8090"))
@@ -202,8 +206,11 @@ def finish(sid: str, body: dict | None = None):
     # publish meshes under /blobs so Quest//spark can hot-load them
     uploader = LocalCopyUploader(BLOB_DIR, f"{PUBLIC_BASE_URL}/blobs")
     rows = [r for r in catalog.all() if r["asset_id"] in {a.asset_id for a in assets}]
+    # Same string on scan_id and capture_id: the session batch son stores
+    # as capture_id on the scene contract.
+    scan_id = f"worker-{sid}"
     payload = build_quest_scan_payload(
-        rows, scan_id=f"worker-{sid}", label=sess["label"],
+        rows, scan_id=scan_id, capture_id=scan_id, label=sess["label"],
         action="ingest_scan" if SON_INGEST else "preview_scan", uploader=uploader,
     )
     # publish URDFs alongside the meshes so urdf_ref is fetchable too
@@ -214,8 +221,11 @@ def finish(sid: str, body: dict | None = None):
             det["urdf_ref"] = uploader.upload(
                 urdf, dest_name=f"{det['asset_id']}/{os.path.basename(urdf)}"
             )
+    contract_errors = export_son_contract_errors(payload)
     son_result = None
-    if SON_ENDPOINT:
+    if contract_errors:
+        son_result = {"ok": False, "error": "; ".join(contract_errors)}
+    elif SON_ENDPOINT:
         try:
             resp = post_scan(payload, SON_ENDPOINT)
             son_result = {"ok": resp.get("ok"), "persisted": resp.get("persisted")}

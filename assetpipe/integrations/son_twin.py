@@ -11,6 +11,14 @@ This module maps assetpipe's catalog rows into the exact payload
 so the GPU worker feeds the twin directly. See docs/SON_INTEGRATION.md.
 
 Only the POST needs `requests`; building the payload is pure stdlib.
+
+``build_quest_scan_payload`` is where export-son sets ``capture_id``. That
+field is the string son requires on
+``docs/cloud/scene_capture_reconstruction_contract.json`` (a stable id for a
+room, object, or scene capture batch). Asset identity stays ``asset_id``,
+which son saves in JayAsset. This body does not read JayFin and does not
+carry a price. Meshes stay URLs (or a short local path when no blob upload
+ran); the bytes never ride in the JSON.
 """
 
 from __future__ import annotations
@@ -19,6 +27,18 @@ import json
 import math
 import os
 from typing import Any, Iterable
+
+# Son's scene contract: capture_id is a required string.
+_PRICE_KEYS = frozenset({
+    "price", "price_usd", "price_cents", "resale_price", "resale_value",
+    "estimated_value", "market_value", "value_usd", "jayfin",
+})
+_MESH_KEYS = frozenset({
+    "point_cloud", "pointcloud", "point_cloud_data", "scene_mesh_data",
+    "rgb_frames", "rgb_keyframes", "image_data_url", "photo_data_url",
+    "video_data_url", "mesh_bytes", "mesh_data", "glb_bytes", "ply_bytes",
+    "obj_data",
+})
 
 # recon method -> son's per-detection `jay3d_state`
 _JAY3D_STATE = {
@@ -89,6 +109,81 @@ def asset_to_detection(row: dict[str, Any], mesh_ref: str | None = None) -> dict
     }
 
 
+def _walk(node: Any):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key, value
+            yield from _walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _walk(value)
+
+
+def _string_has_mesh_bytes(text: str) -> bool:
+    """True when a JSON string is mesh file contents, not a URL or path."""
+    if "glTF" in text or text.startswith("data:"):
+        return True
+    first = text.lstrip().splitlines()[0].strip() if text.strip() else ""
+    if first == "ply":
+        return True
+    if "end_header" in text and ("element vertex" in text or "property float" in text):
+        return True
+    if text.count("\n") >= 3 and sum(
+        1 for line in text.splitlines() if line.startswith("v ")
+    ) >= 3:
+        return True
+    if len(text) > 4096:
+        return True
+    return _base64_mesh_prefix(text)
+
+
+def _base64_mesh_prefix(text: str) -> bool:
+    compact = "".join(text.split())
+    if len(compact) < 80 or len(compact) % 4 != 0:
+        return False
+    alphabet = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+    if any(ch not in alphabet for ch in compact):
+        return False
+    import base64
+    try:
+        raw = base64.b64decode(compact[:64], validate=True)
+    except (ValueError, TypeError):
+        return False
+    return raw.startswith(b"glTF") or raw.startswith(b"ply")
+
+
+def export_son_contract_errors(payload: dict[str, Any]) -> list[str]:
+    """CPU check for an export-son body.
+
+    Fails when ``capture_id`` is missing, blank, or not a string, when the
+    body carries mesh bytes, or when it carries a price. JayFin is not a
+    field on this record.
+    """
+    if not isinstance(payload, dict):
+        return ["capture_id omitted or not a string"]
+    errors: list[str] = []
+    capture_id = payload.get("capture_id")
+    if not isinstance(capture_id, str) or not capture_id.strip():
+        errors.append("capture_id omitted or not a string")
+    saw_mesh = False
+    saw_price = False
+    for key, value in _walk(payload):
+        key_name = key.lower() if isinstance(key, str) else ""
+        if key_name in _PRICE_KEYS:
+            saw_price = True
+        if key_name in _MESH_KEYS:
+            saw_mesh = True
+        if isinstance(value, (bytes, bytearray)) or (
+            isinstance(value, str) and _string_has_mesh_bytes(value)
+        ):
+            saw_mesh = True
+    if saw_mesh:
+        errors.append("payload carries mesh bytes")
+    if saw_price:
+        errors.append("payload carries a price")
+    return errors
+
+
 def build_quest_scan_payload(
     rows: Iterable[dict[str, Any]],
     scan_id: str = "assetpipe-scan",
@@ -96,8 +191,13 @@ def build_quest_scan_payload(
     account_id: str = "acct_lifetwin_shared",
     action: str = "preview_scan",
     uploader=None,
+    capture_id: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the full POST body for `api/quest-asset-scan.js`.
+
+    Sets ``capture_id`` on the envelope. Callers that omit it cite ``scan_id``,
+    so the quest-asset-scan batch and son's scene contract share one string.
+    Pass ``capture_id`` when the capture already has its own id.
 
     When ``uploader`` is given (see integrations.blob), each asset's mesh file
     is uploaded to blob storage and ``model_3d_ref`` is set to the returned
@@ -115,9 +215,12 @@ def build_quest_scan_payload(
                 dest = f"{r['asset_id']}/{os.path.basename(mesh_path)}"
                 mesh_ref = uploader.upload(mesh_path, dest_name=dest)
         detections.append(asset_to_detection(r, mesh_ref=mesh_ref))
-    sources = {d["evidence"][0] for d in detections} if detections else set()
+    # None means "cite the batch id". An explicit value, including "", is kept
+    # so the CPU check can fail a blank id instead of inventing one.
+    cited_capture_id = scan_id if capture_id is None else capture_id
     return {
         "action": action,  # preview_scan (no persist) | ingest_scan
+        "capture_id": cited_capture_id,
         "scan_id": scan_id,
         "account_id": account_id,
         "label": label,
@@ -138,7 +241,14 @@ def build_quest_scan_payload(
 
 
 def post_scan(payload: dict[str, Any], endpoint: str, timeout_s: float = 30.0) -> dict[str, Any]:
-    """POST the payload to a running son `/api/quest-asset-scan`. Needs requests."""
+    """POST the payload to a running son `/api/quest-asset-scan`. Needs requests.
+
+    Refuses a body that omits ``capture_id``, carries mesh bytes, or carries
+    a price. The mesh stays at its URL.
+    """
+    errors = export_son_contract_errors(payload)
+    if errors:
+        raise ValueError("export-son contract: " + "; ".join(errors))
     import requests  # lazy
 
     resp = requests.post(endpoint, json=payload, timeout=timeout_s)
